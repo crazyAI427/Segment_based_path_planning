@@ -66,3 +66,46 @@ and writes for each image:
 The 19 Cityscapes classes: road, sidewalk, building, wall, fence, pole,
 traffic light, traffic sign, vegetation, terrain, sky, person, rider, car,
 truck, bus, train, motorcycle, bicycle.
+
+## Drivable-direction visualization (Tesla/Waymo style)
+
+`drive_direction.py` turns the segmentation into an autonomous-driving style
+overlay: free space, a predicted path, a steering decision, and obstacles.
+
+```bash
+./venv/bin/python drive_direction.py
+```
+
+Outputs per image: `<name>_drive.png` and `<name>_drive_panel.png`.
+
+### How it works
+
+1. **Free space** = `road` pixels. Obstacles (cars, people, bikes) are already
+   *non-road* in the segmentation, so they carve themselves out of the surface.
+2. **Drivable corridor** — the road connected-component anchored at the ego
+   vehicle (bottom-center strip), so disconnected road behind parked cars or
+   buildings is ignored.
+3. **Centerline** — per-row median of the corridor, smoothed with a degree-2
+   polynomial fit (robust to jitter, follows curves).
+4. **Steering** — heading from the nearest corridor point to the farthest clear
+   point → STRAIGHT / SLIGHT|HARD LEFT|RIGHT, with the angle in degrees.
+5. **Obstacles** — vehicle/person blobs are boxed. A blob is flagged *in-path*
+   (red) only if its footprint falls inside the predicted **path lane** (ribbon
+   half-width + margin), otherwise it is shown cyan (detected, off-path).
+6. **Decision** — an in-lane obstacle gates the result to CAUTION or STOP by
+   proximity, and the path ribbon is truncated before the nearest blocker.
+
+### Conditions handled
+
+* no road ahead of the ego → `NO DRIVABLE PATH`
+* the ego hood at the bottom of the frame (skipped automatically)
+* road split by parked cars / islands (component anchored at the ego)
+* curving roads (polynomial centerline)
+* narrow corridors and small horizon gaps (gap tolerance while tracing)
+* obstacle directly in the lane → ribbon stops, status escalates to STOP
+
+### Tuning knobs (top of `drive_direction.py`)
+
+* `ROAD_IDS` / `OBSTACLE_IDS` — which classes count as drivable vs. obstacle
+* `W_NEAR_FRAC`, `W_FAR_FRAC` — path ribbon width near/far
+* proximity fractions in `decide()` — CAUTION / STOP thresholds
