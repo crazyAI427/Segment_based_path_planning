@@ -4,10 +4,6 @@ venv/
 # Downloaded model weights (large; fetch via snapshot_download)
 model/
 
-# Generated inference outputs
-*_mask.png
-*_overlay.png
-*_panel.png
 
 # Python
 __pycache__/
