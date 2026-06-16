@@ -310,12 +310,15 @@ def draw_hud(out, result):
 
 # ==========================================================================
 def main():
+    import sys
+    in_dir = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else HERE
+
     processor, model, device = load_model()
-    print(f"Device: {device}")
+    print(f"Device: {device} | input dir: {in_dir}")
 
     images = sorted(
         p for ext in ("*.png", "*.jpg", "*.jpeg")
-        for p in glob.glob(os.path.join(HERE, ext))
+        for p in glob.glob(os.path.join(in_dir, ext))
         if not p.endswith(("_mask.png", "_overlay.png", "_panel.png",
                             "_drive.png", "_drive_panel.png"))
     )
@@ -336,9 +339,9 @@ def main():
         result = decide(path, nearest_y, seg.shape[0], ok and path is not None)
 
         out = render(bgr, mask, path, obstacles, result, nearest_y)
-        cv2.imwrite(os.path.join(HERE, f"{name}_drive.png"), out)
+        cv2.imwrite(os.path.join(in_dir, f"{name}_drive.png"), out)
         panel = np.hstack([bgr, out])
-        cv2.imwrite(os.path.join(HERE, f"{name}_drive_panel.png"), panel)
+        cv2.imwrite(os.path.join(in_dir, f"{name}_drive_panel.png"), panel)
 
         n_path = sum(o["in_path"] for o in obstacles)
         print(f"  {os.path.basename(path_)}: {result['status']} "
