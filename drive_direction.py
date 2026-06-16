@@ -46,6 +46,23 @@ LOOKAHEAD_FRAC = 0.30    # aim point sits this fraction of image-height ahead
 N_WAYPOINTS = 6          # sparse dots drawn between the ego and aim points
 EMA_ALPHA = 0.5          # temporal smoothing weight for --video (new vs prev)
 
+# ---- camera ground-plane model (metric width estimates) ------------------
+# Flat-ground pinhole model. Lateral metres-per-pixel = cam_height / (v - v0),
+# which is INDEPENDENT of focal length (it cancels). Forward distance needs
+# focal length, so it is the softer estimate. Defaults match the Cityscapes
+# capture car; override per camera with the CLI flags.
+CAM_HEIGHT_M = 1.22      # camera mounting height above ground (metres)
+HORIZON_FRAC = 0.50      # horizon row v0 as a fraction of image height
+FOCAL_PX_2048 = 2262.0   # focal length in px at 2048 width (distance only)
+
+# Agent footprints: (width_metres, lateral_safety_margin_metres).
+AGENT_PROFILES = {
+    "car": (1.80, 0.25),   # passenger car (current ego platform)
+    "b2":  (0.45, 0.12),   # Unitree B2 quadruped
+    "go2": (0.31, 0.10),   # Unitree Go2 quadruped
+    "g1":  (0.45, 0.12),   # Unitree G1 humanoid (shoulder width)
+}
+
 # ---- colors (BGR, since we draw/save with OpenCV) -------------------------
 C_FREESPACE = (40, 200, 40)      # green road shading
 C_AIM = (255, 180, 0)            # aim point / waypoints (Tesla blue-cyan)
@@ -195,6 +212,109 @@ def find_obstacles(seg, path):
 
 
 # ==========================================================================
+# Metric estimation (camera ground-plane model)  +  fit / detour decision
+# ==========================================================================
+def estimate_horizon(seg):
+    """Horizon row (as a fraction of height) from where the road vanishes:
+    the topmost row still holding a meaningful amount of road. For a flat road
+    this is the vanishing point, i.e. the horizon. Clamped to a sane band."""
+    road = np.isin(seg, list(ROAD_IDS))
+    H, W = seg.shape
+    counts = road.sum(axis=1)
+    ys = np.where(counts > max(5, int(0.01 * W)))[0]
+    frac = (ys.min() / H) if len(ys) else HORIZON_FRAC
+    return float(np.clip(frac, 0.35, 0.55))
+
+
+class Ground:
+    """Flat-ground pinhole model for pixel <-> metre conversion."""
+
+    def __init__(self, H, W, cam_h=CAM_HEIGHT_M, horizon_frac=HORIZON_FRAC,
+                 focal2048=FOCAL_PX_2048):
+        self.H, self.W = H, W
+        self.h = cam_h
+        self.v0 = horizon_frac * H                 # horizon row
+        self.f = focal2048 * (W / 2048.0)          # focal scaled to this width
+
+    def m_per_px(self, v):
+        """Lateral metres per pixel at row v (focal-independent)."""
+        return self.h / max(v - self.v0, 1.0)
+
+    def width_m(self, px, v):
+        return px * self.m_per_px(v)
+
+    def distance_m(self, v):
+        """Forward ground distance at row v (depends on focal length)."""
+        return self.f * self.h / max(v - self.v0, 1.0)
+
+    def reliable(self, v):
+        """Width estimates are trustworthy only well below the horizon."""
+        return (v - self.v0) > 0.06 * self.H
+
+
+def passability(road_mask, box, ground):
+    """Free lateral clearance (metres) to the left/right of an obstacle box,
+    measured on the road at the obstacle's base row."""
+    H, W = road_mask.shape
+    x, y, w, h = box
+    ox0, ox1 = x, x + w
+    v_base = min(y + h - 1, H - 1)
+    rows = [r for r in (v_base, v_base - 4, v_base - 8) if ground.v0 + 2 < r < H]
+    if not rows:
+        return None
+    lefts, rights = [], []
+    for r in rows:
+        row = road_mask[r]
+        l, c = 0, min(ox0 - 1, W - 1)
+        while c >= 0 and row[c]:
+            l += 1; c -= 1
+        rr, c = 0, min(ox1, W - 1)
+        while c < W and row[c]:
+            rr += 1; c += 1
+        lefts.append(l); rights.append(rr)
+    mpp = ground.m_per_px(v_base)
+    return {"left_m": float(np.median(lefts)) * mpp,
+            "right_m": float(np.median(rights)) * mpp,
+            "v_base": v_base, "dist_m": ground.distance_m(v_base),
+            "reliable": ground.reliable(v_base)}
+
+
+def analyze_fit(seg, obstacles, ground, agent_width, margin):
+    """Estimate each obstacle's width (metres) and decide, for the nearest
+    in-lane obstacle, whether the agent can DETOUR around it or must STOP.
+
+    Returns a dict (or None when nothing is in the lane). Mutates each obstacle
+    with `width_m`, and tags the deciding one with `decider=True`.
+    """
+    road_mask = np.isin(seg, list(ROAD_IDS))
+    for o in obstacles:
+        x, y, w, h = o["box"]
+        o["width_m"] = ground.width_m(w, min(y + h - 1, ground.H - 1))
+
+    in_lane = [o for o in obstacles if o["in_path"]]
+    if not in_lane:
+        return None
+    target = max(in_lane, key=lambda o: o["near_y"])      # nearest blocker
+    target["decider"] = True
+
+    clr = passability(road_mask, target["box"], ground)
+    need = agent_width + 2 * margin
+    if clr is None:
+        # obstacle sits at/above the horizon -> too far to measure; keep going.
+        return {"obstacle": target, "need_m": need, "left_m": 0.0, "right_m": 0.0,
+                "best_m": 0.0, "side": None, "action": "FAR", "dist_m": None,
+                "reliable": False}
+
+    best, side = (clr["left_m"], "left") if clr["left_m"] >= clr["right_m"] \
+        else (clr["right_m"], "right")
+    action = "DETOUR" if best >= need else "STOP"
+    return {"obstacle": target, "need_m": need, "left_m": clr["left_m"],
+            "right_m": clr["right_m"], "side": side if action == "DETOUR" else None,
+            "best_m": best, "action": action, "dist_m": clr["dist_m"],
+            "reliable": clr["reliable"]}
+
+
+# ==========================================================================
 # Steering target (pure-pursuit) + decision
 # ==========================================================================
 def path_geometry(path, nearest_obstacle_y, H,
@@ -273,7 +393,7 @@ def smooth_geometry(geom, prev, alpha=EMA_ALPHA):
 # ==========================================================================
 # Rendering  (point / aim-based, not a drawn path line)
 # ==========================================================================
-def render(image_bgr, mask, geom, obstacles, result, aim_radius=0):
+def render(image_bgr, mask, geom, obstacles, result, aim_radius=0, fit=None):
     H, W = mask.shape
     out = image_bgr.copy()
 
@@ -288,9 +408,27 @@ def render(image_bgr, mask, geom, obstacles, result, aim_radius=0):
         x, y, w, h = o["box"]
         col = C_OBST_PATH if o["in_path"] else C_OBST_SIDE
         cv2.rectangle(out, (x, y), (x + w, y + h), col, 2)
-        tag = o["name"] + (" !" if o["in_path"] else "")
+        tag = o["name"]
+        if o.get("width_m") is not None:
+            tag += f" {o['width_m']:.1f}m"
+        if o["in_path"]:
+            tag += " !"
         cv2.putText(out, tag, (x, max(y - 5, 12)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
+
+    # 2b) fit / detour verdict drawn on the deciding obstacle.
+    if fit is not None:
+        x, y, w, h = fit["obstacle"]["box"]
+        verdict = (f"{fit['action']}"
+                   + (f" {fit['side'].upper()}" if fit.get("side") else "")
+                   + f"  gap L{fit['left_m']:.1f} R{fit['right_m']:.1f}m / need {fit['need_m']:.1f}m")
+        vcol = {"DETOUR": C_CLEAR, "FAR": C_CAUTION}.get(fit["action"], C_STOP)
+        yb = min(y + h + 20, H - 6)
+        cv2.putText(out, verdict, (max(x, 4), yb),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, vcol, 2, cv2.LINE_AA)
+        if not fit["reliable"]:
+            cv2.putText(out, "(far: low confidence)", (max(x, 4), min(yb + 20, H - 2)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
 
     # 3) steering output = ego point + aim point (the per-frame direction).
     if geom is not None:
@@ -316,14 +454,15 @@ def render(image_bgr, mask, geom, obstacles, result, aim_radius=0):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
 
     # 4) HUD
-    draw_hud(out, result, geom)
+    draw_hud(out, result, geom, fit)
     return out
 
 
-def draw_hud(out, result, geom=None):
+def draw_hud(out, result, geom=None, fit=None):
     H, W = out.shape[:2]
+    n_lines = 4 + (1 if fit is not None else 0)
     panel = out.copy()
-    cv2.rectangle(panel, (0, 0), (int(W * 0.34), 124), (0, 0, 0), -1)
+    cv2.rectangle(panel, (0, 0), (int(W * 0.40), 26 * n_lines + 8), (0, 0, 0), -1)
     cv2.addWeighted(panel, 0.55, out, 0.45, 0, out)
     cv2.putText(out, result["status"], (12, 30),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.62, result["color"], 2, cv2.LINE_AA)
@@ -335,6 +474,13 @@ def draw_hud(out, result, geom=None):
         ax, ay = geom["aim"]
         cv2.putText(out, f"aim: ({int(ax)}, {int(ay)})", (12, 108),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, C_AIM, 1, cv2.LINE_AA)
+    if fit is not None:
+        vcol = C_CLEAR if fit["action"] == "DETOUR" else C_STOP
+        txt = (f"{result.get('agent', 'agent')}: {fit['action']}"
+               + (f" {fit['side']}" if fit.get("side") else "")
+               + f" (best {fit.get('best_m', 0):.1f} / need {fit['need_m']:.1f}m)")
+        cv2.putText(out, txt, (12, 134),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, vcol, 1, cv2.LINE_AA)
 
 
 # ==========================================================================
@@ -353,8 +499,20 @@ def main():
     ap.add_argument("--lookahead", type=float, default=LOOKAHEAD_FRAC,
                     help="aim-point distance as a fraction of image height "
                          "(smaller = nearer the car)")
+    ap.add_argument("--agent", choices=sorted(AGENT_PROFILES), default="car",
+                    help="ego platform footprint for the fit/detour decision")
+    ap.add_argument("--agent-width", type=float, default=None,
+                    help="override agent width in metres")
+    ap.add_argument("--cam-height", type=float, default=CAM_HEIGHT_M,
+                    help="camera height above ground in metres")
+    ap.add_argument("--horizon", type=float, default=None,
+                    help="horizon row as a fraction of image height "
+                         "(default: auto-estimated from where the road vanishes)")
     args = ap.parse_args()
     in_dir = os.path.abspath(args.input_dir)
+
+    base_w, margin = AGENT_PROFILES[args.agent]
+    agent_width = args.agent_width if args.agent_width is not None else base_w
 
     processor, model, device = load_model()
     mode = "video (temporal smoothing)" if args.video else "per-frame (independent)"
@@ -388,17 +546,31 @@ def main():
             geom = smooth_geometry(geom, prev_geom)
             prev_geom = geom
         result = classify(geom, nearest_y, seg.shape[0], ok and path is not None)
+        result["agent"] = f"{args.agent} {agent_width:.2f}m"
 
-        out = render(bgr, mask, geom, obstacles, result, aim_radius=args.aim_radius)
+        horizon = args.horizon if args.horizon is not None else estimate_horizon(seg)
+        ground = Ground(*seg.shape, cam_h=args.cam_height, horizon_frac=horizon)
+        fit = analyze_fit(seg, obstacles, ground, agent_width, margin)
+        if fit is not None and fit["action"] == "STOP":   # can't pass -> escalate
+            result["status"] = f"STOP - cannot pass ({args.agent})"
+            result["color"] = C_STOP
+
+        out = render(bgr, mask, geom, obstacles, result,
+                     aim_radius=args.aim_radius, fit=fit)
         cv2.imwrite(os.path.join(in_dir, f"{name}_drive.png"), out)
         panel = np.hstack([bgr, out])
         cv2.imwrite(os.path.join(in_dir, f"{name}_drive_panel.png"), panel)
 
         n_path = sum(o["in_path"] for o in obstacles)
         aim = f"({int(geom['aim'][0])},{int(geom['aim'][1])})" if geom else "-"
+        fit_txt = ""
+        if fit is not None:
+            fit_txt = (f" | FIT {fit['action']}"
+                       + (f" {fit['side']}" if fit.get("side") else "")
+                       + f" (L{fit['left_m']:.1f}/R{fit['right_m']:.1f} need {fit['need_m']:.1f}m)")
         print(f"  {os.path.basename(path_)}: {result['status']} "
               f"| heading {result['angle']:+.1f} deg | aim {aim} "
-              f"| obstacles {len(obstacles)} ({n_path} in path)")
+              f"| obstacles {len(obstacles)} ({n_path} in path){fit_txt}")
     print("Done.")
 
 

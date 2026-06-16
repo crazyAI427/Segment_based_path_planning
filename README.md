@@ -138,3 +138,61 @@ Outputs per image: `<name>_drive.png` and `<name>_drive_panel.png`.
 * `LOOKAHEAD_FRAC` — how far ahead the aim point sits
 * `EMA_ALPHA` — temporal smoothing weight for `--video`
 * proximity fractions in `classify()` — CAUTION / STOP thresholds
+
+## Stop-vs-detour: object width & passability (metric)
+
+Given the agent's physical width, the tool estimates the obstacle/gap widths in
+**metres** and decides whether the agent can squeeze past (DETOUR) or must STOP.
+A wide car may be unable to pass a gap that a narrow Unitree robot fits through.
+
+```bash
+./venv/bin/python drive_direction.py test --agent car   # 1.80 m -> often STOP
+./venv/bin/python drive_direction.py test --agent b2    # 0.45 m -> often DETOUR
+./venv/bin/python drive_direction.py test --agent-width 0.6 --cam-height 0.4
+```
+
+Profiles (`--agent`): `car` 1.80 m · `b2` 0.45 m · `go2` 0.31 m · `g1` 0.45 m
+(each with a lateral safety margin). Override with `--agent-width`.
+
+### The camera ground-plane model
+
+Converting pixels to metres uses a flat-ground pinhole model. The key result:
+
+```
+lateral_metres_per_pixel(row v) = camera_height / (v - horizon_row)
+```
+
+**Lateral width is independent of focal length** (it cancels), so obstacle and
+gap widths depend only on the camera height and the horizon row — both robust
+and overridable (`--cam-height`, `--horizon`). The horizon is auto-estimated
+from where the road vanishes. Forward *distance* does use focal length, so it is
+reported only as a softer estimate.
+
+For each in-lane obstacle the tool measures the free road clearance to its left
+and right at its base row, compares the wider side against
+`agent_width + 2 * margin`, and emits **DETOUR <side>**, **STOP** (no room), or
+**FAR** (obstacle at/near the horizon — too far to measure, reassess closer).
+
+### Assumptions & limits (honest)
+
+* flat ground, level camera, no lens distortion
+* apparent width (a side-on car reads as its length, not its width)
+* accuracy degrades near the horizon (small `v - horizon`); such cases are
+  flagged "low confidence" / FAR rather than trusted
+* defaults match the Cityscapes capture car (height 1.22 m); other cameras need
+  `--cam-height` / `--horizon` (or real calibration)
+
+### Future-work plan (to make this production-grade)
+
+1. **Real calibration** — load camera intrinsics/extrinsics (Cityscapes ships
+   `camera/*.json`) instead of assumed values; removes the flat-ground guesswork.
+2. **True BEV / IPM** — warp to a metric bird's-eye grid and measure the gap as a
+   real corridor polygon, not a single scan row.
+3. **Agent footprint, not just width** — model length + turning radius so the
+   detour is checked along the swept path, not only at the obstacle row.
+4. **Depth fusion** — use stereo (Cityscapes has disparity) or a mono-depth net
+   to get per-pixel metric depth, decoupling from the flat-ground assumption.
+5. **Temporal tracking** — track obstacles across frames (the `--video` hook) for
+   stable distances, closing speed, and time-to-collision gating.
+6. **Plan the detour** — once DETOUR is chosen, bias the pure-pursuit aim point
+   toward the open side and re-verify clearance along the new trajectory.
