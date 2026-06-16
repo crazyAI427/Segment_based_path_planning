@@ -70,13 +70,29 @@ truck, bus, train, motorcycle, bicycle.
 ## Drivable-direction visualization (Tesla/Waymo style)
 
 `drive_direction.py` turns the segmentation into an autonomous-driving style
-overlay: free space, a predicted path, a steering decision, and obstacles.
+**steering output**. The result is a per-frame *aim point* (a steering target),
+not a drawn path line — the way a real controller consumes it.
 
 ```bash
-./venv/bin/python drive_direction.py
+./venv/bin/python drive_direction.py [input_dir] [--video]
 ```
 
+* `input_dir` — folder of frames/images (default: this folder)
+* `--video`   — treat the inputs as an ordered frame sequence and EMA-smooth the
+  aim point across frames (use only for true consecutive frames, not a set of
+  unrelated images)
+
 Outputs per image: `<name>_drive.png` and `<name>_drive_panel.png`.
+
+### Output
+
+* **aim point** (large circle) — the pure-pursuit look-ahead target the car
+  steers toward; pulled back to stop before the nearest in-lane obstacle
+* **ego point** (small circle) — the car's near reference at the frame bottom
+* **arrow** — the steering direction, i.e. the `ego -> aim` vector
+* small dots — sparse trajectory waypoints (a hint, not a solid line)
+* obstacle boxes — red if inside the path lane, cyan if merely detected
+* HUD — status, steer label, heading angle, and the aim-point pixel
 
 ### How it works
 
@@ -87,13 +103,17 @@ Outputs per image: `<name>_drive.png` and `<name>_drive_panel.png`.
    buildings is ignored.
 3. **Centerline** — per-row median of the corridor, smoothed with a degree-2
    polynomial fit (robust to jitter, follows curves).
-4. **Steering** — heading from the nearest corridor point to the farthest clear
-   point → STRAIGHT / SLIGHT|HARD LEFT|RIGHT, with the angle in degrees.
+4. **Aim point (pure pursuit)** — a single look-ahead point `LOOKAHEAD_FRAC` of
+   the image height ahead on the centerline, clamped to the clear distance and
+   to the nearest in-lane obstacle. The `ego -> aim` vector gives the heading
+   (STRAIGHT / SLIGHT|HARD LEFT|RIGHT + angle).
 5. **Obstacles** — vehicle/person blobs are boxed. A blob is flagged *in-path*
    (red) only if its footprint falls inside the predicted **path lane** (ribbon
    half-width + margin), otherwise it is shown cyan (detected, off-path).
 6. **Decision** — an in-lane obstacle gates the result to CAUTION or STOP by
-   proximity, and the path ribbon is truncated before the nearest blocker.
+   proximity, and the aim point is pulled back before the nearest blocker.
+7. **Temporal smoothing** (`--video`) — EMA on the aim point across frames so the
+   steering target is stable in a video stream rather than flickering per frame.
 
 ### Conditions handled
 
@@ -102,10 +122,12 @@ Outputs per image: `<name>_drive.png` and `<name>_drive_panel.png`.
 * road split by parked cars / islands (component anchored at the ego)
 * curving roads (polynomial centerline)
 * narrow corridors and small horizon gaps (gap tolerance while tracing)
-* obstacle directly in the lane → ribbon stops, status escalates to STOP
+* obstacle directly in the lane → aim point stops short, status escalates
+* frame-to-frame jitter in a video stream (`--video` EMA smoothing)
 
 ### Tuning knobs (top of `drive_direction.py`)
 
 * `ROAD_IDS` / `OBSTACLE_IDS` — which classes count as drivable vs. obstacle
-* `W_NEAR_FRAC`, `W_FAR_FRAC` — path ribbon width near/far
-* proximity fractions in `decide()` — CAUTION / STOP thresholds
+* `LOOKAHEAD_FRAC` — how far ahead the aim point sits
+* `EMA_ALPHA` — temporal smoothing weight for `--video`
+* proximity fractions in `classify()` — CAUTION / STOP thresholds
