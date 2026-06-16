@@ -74,13 +74,20 @@ truck, bus, train, motorcycle, bicycle.
 not a drawn path line — the way a real controller consumes it.
 
 ```bash
-./venv/bin/python drive_direction.py [input_dir] [--video]
+./venv/bin/python drive_direction.py [input_dir] \
+    [--video] [--aim-radius PX] [--dots N] [--lookahead FRAC]
 ```
 
-* `input_dir` — folder of frames/images (default: this folder)
-* `--video`   — treat the inputs as an ordered frame sequence and EMA-smooth the
-  aim point across frames (use only for true consecutive frames, not a set of
-  unrelated images)
+* `input_dir`     — folder of frames/images (default: this folder)
+* `--video`       — treat the inputs as an ordered frame sequence and EMA-smooth
+  the aim point across frames (use only for true consecutive frames, not a set
+  of unrelated images)
+* `--aim-radius`  — aim-point circle radius in px (0 = auto from image width);
+  the ego dot and waypoint dots scale from it
+* `--dots`        — number of blue waypoint dots between the ego and aim points
+* `--lookahead`   — aim-point distance as a fraction of image height; **smaller
+  = nearer the car** (and, like real pure pursuit, a shorter look-ahead yields a
+  larger/twitchier steering angle)
 
 Outputs per image: `<name>_drive.png` and `<name>_drive_panel.png`.
 

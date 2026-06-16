@@ -42,7 +42,7 @@ ID_NAME = {
 }
 
 # ---- steering / pure-pursuit knobs ---------------------------------------
-LOOKAHEAD_FRAC = 0.40    # aim point sits this fraction of image-height ahead
+LOOKAHEAD_FRAC = 0.30    # aim point sits this fraction of image-height ahead
 N_WAYPOINTS = 6          # sparse dots drawn between the ego and aim points
 EMA_ALPHA = 0.5          # temporal smoothing weight for --video (new vs prev)
 
@@ -197,14 +197,15 @@ def find_obstacles(seg, path):
 # ==========================================================================
 # Steering target (pure-pursuit) + decision
 # ==========================================================================
-def path_geometry(path, nearest_obstacle_y, H):
+def path_geometry(path, nearest_obstacle_y, H,
+                  lookahead_frac=LOOKAHEAD_FRAC, n_dots=N_WAYPOINTS):
     """Pure-pursuit style steering target. Returns geometry as a dict
     {ego, aim, waypoints} in image pixels, or None when there is no path.
 
     The car is steered toward a single look-ahead *aim point* sitting
-    LOOKAHEAD_FRAC of the image height ahead, pulled back to the nearest
-    in-lane obstacle so we never aim past a blocker. This is the per-frame
-    control output (a point + the ego->aim vector), not a drawn line.
+    `lookahead_frac` of the image height ahead, pulled back to the nearest
+    in-lane obstacle so we never aim past a blocker. `n_dots` is the number of
+    intermediate waypoints drawn between the ego and aim points.
     """
     if path is None:
         return None
@@ -212,14 +213,14 @@ def path_geometry(path, nearest_obstacle_y, H):
     ego_x, ego_y = float(xs[0]), float(ys[0])            # near anchor (the car)
     y_far = float(ys[-1])                                # farthest clear row
 
-    target_y = ego_y - LOOKAHEAD_FRAC * H                # look-ahead row (up = ahead)
+    target_y = ego_y - lookahead_frac * H                # look-ahead row (up = ahead)
     target_y = max(target_y, y_far)                      # don't aim past clear space
     if nearest_obstacle_y is not None:                   # nor past a blocker
         target_y = max(target_y, float(nearest_obstacle_y))
     target_y = min(target_y, ego_y)
     aim_x = float(np.clip(np.polyval(poly, target_y), 0, None))
 
-    wp_ys = np.linspace(ego_y, target_y, N_WAYPOINTS)
+    wp_ys = np.linspace(ego_y, target_y, max(n_dots, 0) + 2)   # +2 for the endpoints
     waypoints = [(float(np.clip(np.polyval(poly, y), 0, None)), float(y)) for y in wp_ys]
     return {"ego": (ego_x, ego_y), "aim": (aim_x, target_y), "waypoints": waypoints}
 
@@ -272,7 +273,7 @@ def smooth_geometry(geom, prev, alpha=EMA_ALPHA):
 # ==========================================================================
 # Rendering  (point / aim-based, not a drawn path line)
 # ==========================================================================
-def render(image_bgr, mask, geom, obstacles, result):
+def render(image_bgr, mask, geom, obstacles, result, aim_radius=0):
     H, W = mask.shape
     out = image_bgr.copy()
 
@@ -291,21 +292,18 @@ def render(image_bgr, mask, geom, obstacles, result):
         cv2.putText(out, tag, (x, max(y - 5, 12)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 1, cv2.LINE_AA)
 
-    # 3) steering output = ego point -> aim point (the per-frame direction).
+    # 3) steering output = ego point + aim point (the per-frame direction).
     if geom is not None:
         ex, ey = map(int, geom["ego"])
         ax, ay = map(int, geom["aim"])
         color = result["color"]
-        r_aim = max(8, int(W * 0.012))
-        r_ego = max(5, int(W * 0.007))
-        thick = max(4, int(W * 0.005))
+        r_aim = aim_radius if aim_radius > 0 else max(8, int(W * 0.012))
+        r_ego = max(5, int(r_aim * 0.6))
+        r_dot = max(3, int(r_aim * 0.4))
 
         # sparse waypoint dots between ego and aim (the trajectory hint)
         for wx, wy in geom["waypoints"][1:-1]:
-            cv2.circle(out, (int(wx), int(wy)), max(3, r_ego - 2), C_AIM, -1, cv2.LINE_AA)
-
-        # steering arrow: ego -> aim
-        cv2.arrowedLine(out, (ex, ey), (ax, ay), color, thick, cv2.LINE_AA, tipLength=0.25)
+            cv2.circle(out, (int(wx), int(wy)), r_dot, C_AIM, -1, cv2.LINE_AA)
 
         # near (ego) point
         cv2.circle(out, (ex, ey), r_ego, (255, 255, 255), -1, cv2.LINE_AA)
@@ -348,6 +346,13 @@ def main():
     ap.add_argument("--video", action="store_true",
                     help="treat inputs as an ordered frame sequence and EMA-smooth "
                          "the aim point across frames")
+    ap.add_argument("--aim-radius", type=int, default=0,
+                    help="aim-point circle radius in px (0 = auto from width)")
+    ap.add_argument("--dots", type=int, default=N_WAYPOINTS - 2,
+                    help="number of blue waypoint dots between ego and aim")
+    ap.add_argument("--lookahead", type=float, default=LOOKAHEAD_FRAC,
+                    help="aim-point distance as a fraction of image height "
+                         "(smaller = nearer the car)")
     args = ap.parse_args()
     in_dir = os.path.abspath(args.input_dir)
 
@@ -377,13 +382,14 @@ def main():
         path = fit_path(rows)
         obstacles, nearest_y = find_obstacles(seg, path)
 
-        geom = path_geometry(path, nearest_y, seg.shape[0])
+        geom = path_geometry(path, nearest_y, seg.shape[0],
+                             lookahead_frac=args.lookahead, n_dots=args.dots)
         if args.video:                       # smooth the aim point across frames
             geom = smooth_geometry(geom, prev_geom)
             prev_geom = geom
         result = classify(geom, nearest_y, seg.shape[0], ok and path is not None)
 
-        out = render(bgr, mask, geom, obstacles, result)
+        out = render(bgr, mask, geom, obstacles, result, aim_radius=args.aim_radius)
         cv2.imwrite(os.path.join(in_dir, f"{name}_drive.png"), out)
         panel = np.hstack([bgr, out])
         cv2.imwrite(os.path.join(in_dir, f"{name}_drive_panel.png"), panel)
